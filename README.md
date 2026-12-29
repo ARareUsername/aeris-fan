@@ -33,13 +33,13 @@ Generic fan tools like NBFC frequently can't reach the laptop's full OEM max RPM
 - **Zero Electron, zero WebView2, zero .NET runtime.**
 - **~850 KB** single executable (service, tray, CLI, Quick Flyout, and Curve Editor all in one).
 - **~5 MB** total background RAM (`~2.5 MB` Windows Service + `~2.6 MB` tray; **0 MB** UI RAM when closed).
-- **Fans-only by design.** Never touches CPU SMU/TDP limits or GPU voltage/clocks, so it plays cleanly alongside **UXTU**, **MSI Afterburner**, and Windows power plans.
+- **Fans-only by design.** Never touches CPU SMU/TDP limits or GPU voltage/clocks, so it plays cleanly alongside Windows power plans and any third-party tuning tools.
 
 ## Who Is This For?
 
 - **Acer Aspire, Nitro, and Predator laptop owners** who want to uninstall or disable NitroSense (`PSSvc`) while keeping full hardware fan speed range (including true OEM Max RPM).
-- **Gamers who want hands-off cooling:** automatic fan profile switching when a game launches, with a configurable post-game cooldown so GPU VRMs and heatpipes cool down before fans drop back to quiet.
-- **Minimalists and tweakers** who already manage CPU/GPU tuning separately (UXTU, Afterburner, ThrottleStop) and just want a fast, clean, native fan controller that blends into Windows 11 (and pairs naturally with minimalist shells like `fursonek/smooth`).
+- **Gamers who want hands-off cooling:** automatic fan profile switching when a game launches, with a configurable post-game cooldown so your laptop finishes cooling down before the fans drop back to quiet.
+- **Anyone who wants a fast, native, fans-only tool:** lightweight, stays out of the way, blends naturally into Windows 11, and won't interfere with your existing power plans or third-party tuning apps.
 
 ---
 
@@ -51,7 +51,7 @@ Generic fan tools like NBFC frequently can't reach the laptop's full OEM max RPM
 
 - **Quick Flyout:** Click the tray icon (or taskbar pin) for instant live CPU/GPU temps & RPM, `Auto | Curve | Manual | Max` switching, profile selection, manual pill sliders, and a Game Mode toggle. Dismisses on click-outside or `Esc`.
 - **Full Custom Fan Curves:** Independent CPU & GPU curves or **Linked (max temp)** mode, 1°C / 1% free dragging, double-click to add nodes, right-click to delete, granular keyboard & stepper editing, a distinct live sensor beacon, and a **15-second Test** preview before saving.
-- **Automatic Game Mode:** Detects games in watched folders (Steam libraries, `C:\Games`, etc.) or custom `.exe` entries (`+ Running app` picker or `.exe` browser), supports per-game profile overrides, and includes a post-game cooldown (`0s / 30s / 45s / 60s`).
+- **Automatic Game Mode:** Detects games in watched folders (Steam libraries or any custom folder) or custom `.exe` entries (`+ Running app` picker or `.exe` browser), supports per-game profile overrides, and includes a post-game cooldown (`0s / 30s / 45s / 60s`).
 - **AC vs Battery Awareness:** Automatically switches between your preferred plugged-in and battery fan profiles.
 - **Adaptive Windows 11 Glass UI:** Automatically extracts a unified accent color from your desktop wallpaper (with 8 built-in presets), supports `Dark | Light | System` themes, `Live | Wallpaper (Mica) | Solid` backgrounds, `100% | 110% | 125% | 140%` crisp vector scaling, custom fonts, and native refresh-rate VSync spring animations (`0%` idle CPU when settled).
 - **Hardware Fail-Safe:** Automatically hands fan control back to BIOS `Auto` on service stop, crash, or repeated sensor read failures.
@@ -73,7 +73,7 @@ Aeris Fan uses Acer's `root\WMI\AcerGamingFunction` WMI provider (fan IDs `1` CP
 
 | Status | Hardware |
 | :--- | :--- |
-| **Verified** | Acer Aspire 7 **A715-42G** (BIOS V1.10, Ryzen 5 5500U + RTX 3050 Ti) |
+| **Verified** | Acer Aspire 7 **A715-42G** |
 | **Expected to work** | Acer Nitro 5 / Nitro 16 / Aspire Gaming / Predator models that expose `root\WMI\AcerGamingFunction` (the same WMI class used by NitroSense) |
 
 > **Tip:** Before installing, you can verify your laptop supports the WMI interface by running this in PowerShell:

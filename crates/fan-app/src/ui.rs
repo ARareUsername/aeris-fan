@@ -1,4 +1,7 @@
-use crate::theme::{ACCENT_PRESETS, Palette, Rgb, Spring};
+use crate::theme::{
+    configure_crisp_rt, crisp_stroke, enable_per_monitor_dpi, snap_half_px, snap_px,
+    ACCENT_PRESETS, Palette, Rgb, Spring,
+};
 use fan_core::{
     config_path, BackdropMode, Config, CurvePoint, FanCurve, FanMode, IpcRequest, IpcResponse,
     Profile, ServiceState, ThemeMode,
@@ -26,7 +29,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_GDI_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
@@ -53,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
     GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
-    SetProcessDPIAware, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     CS_DBLCLKS, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
     HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG, SIZE_MINIMIZED,
     SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE,
@@ -155,6 +158,20 @@ impl Rect {
             radiusX: radius,
             radiusY: radius,
         }
+    }
+    fn rr_stroke(self, radius: f32, scale: f32) -> (D2D1_ROUNDED_RECT, f32) {
+        let (w, inset) = crisp_stroke(scale);
+        let r = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: snap_px(self.l, scale) + inset,
+                top: snap_px(self.t, scale) + inset,
+                right: snap_px(self.r, scale) - inset,
+                bottom: snap_px(self.b, scale) - inset,
+            },
+            radiusX: (radius - inset).max(0.0),
+            radiusY: (radius - inset).max(0.0),
+        };
+        (r, w)
     }
 }
 
@@ -732,7 +749,7 @@ pub fn run_ui() -> Result<(), String> {
             }
         }
 
-        let _ = SetProcessDPIAware();
+        enable_per_monitor_dpi();
         let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
 
         let wc = WNDCLASSW {
@@ -2162,6 +2179,7 @@ unsafe fn click_settings(st: &mut UiState, x: f32, y: f32) {
             st.dpi_scale = new_scale;
             if let Some(rt) = &st.rt {
                 rt.SetDpi(new_scale * 96.0, new_scale * 96.0);
+                configure_crisp_rt(rt, &st.dwrite, new_scale);
             }
             let px_w = (st.win_w * new_scale).round().max(MIN_WIN_W * new_scale) as i32;
             let px_h = (st.win_h * new_scale).round().max(MIN_WIN_H * new_scale) as i32;
@@ -2312,6 +2330,7 @@ unsafe fn ensure_rt(st: &mut UiState) -> Result<(), String> {
         .d2d
         .CreateHwndRenderTarget(&rt_props, &hwnd_props)
         .map_err(|e| format!("CreateHwndRenderTarget: {e}"))?;
+    configure_crisp_rt(&rt, &st.dwrite, st.dpi_scale);
     st.rt = Some(rt);
     Ok(())
 }
@@ -2335,8 +2354,55 @@ unsafe fn draw_text(
         &rect.d2d(),
         b,
         D2D1_DRAW_TEXT_OPTIONS_NONE,
-        DWRITE_MEASURING_MODE_NATURAL,
+        DWRITE_MEASURING_MODE_GDI_NATURAL,
     );
+}
+
+#[inline]
+unsafe fn rt_scale(rt: &ID2D1HwndRenderTarget) -> f32 {
+    let mut dx = 96.0;
+    let mut dy = 96.0;
+    rt.GetDpi(&mut dx, &mut dy);
+    (dx / 96.0).max(1.0)
+}
+
+#[inline]
+unsafe fn stroke_rr(
+    rt: &ID2D1HwndRenderTarget,
+    rect: Rect,
+    radius: f32,
+    b: &ID2D1SolidColorBrush,
+) {
+    let (rr, sw) = rect.rr_stroke(radius, rt_scale(rt));
+    rt.DrawRoundedRectangle(&rr, b, sw, None);
+}
+
+#[inline]
+unsafe fn stroke_hline(
+    rt: &ID2D1HwndRenderTarget,
+    x1: f32,
+    x2: f32,
+    y: f32,
+    b: &ID2D1SolidColorBrush,
+) {
+    let sc = rt_scale(rt);
+    let (sw, _) = crisp_stroke(sc);
+    let sy = snap_half_px(y, sc);
+    rt.DrawLine(D2D_POINT_2F { x: x1, y: sy }, D2D_POINT_2F { x: x2, y: sy }, b, sw, None);
+}
+
+#[inline]
+unsafe fn stroke_vline(
+    rt: &ID2D1HwndRenderTarget,
+    x: f32,
+    y1: f32,
+    y2: f32,
+    b: &ID2D1SolidColorBrush,
+) {
+    let sc = rt_scale(rt);
+    let (sw, _) = crisp_stroke(sc);
+    let sx = snap_half_px(x, sc);
+    rt.DrawLine(D2D_POINT_2F { x: sx, y: y1 }, D2D_POINT_2F { x: sx, y: y2 }, b, sw, None);
 }
 
 unsafe fn draw_toggle(rt: &ID2D1HwndRenderTarget, rect: Rect, t: f32, p: &Palette) {
@@ -2397,7 +2463,7 @@ unsafe fn draw_checkbox(rt: &ID2D1HwndRenderTarget, rect: Rect, checked: bool, p
             rt.FillRoundedRectangle(&rect.rr(5.0), &bg);
         }
         if let Some(br) = brush(rt, p.row_border) {
-            rt.DrawRoundedRectangle(&rect.rr(5.0), &br, 1.0, None);
+            stroke_rr(rt, rect, 5.0, &br);
         }
     }
 }
@@ -2417,7 +2483,7 @@ unsafe fn draw_segmented(
         rt.FillRoundedRectangle(&track.rr(10.0), &tb);
     }
     if let Some(br) = brush(rt, p.row_border) {
-        rt.DrawRoundedRectangle(&track.rr(10.0), &br, 1.0, None);
+        stroke_rr(rt, track, 10.0, &br);
     }
     let pad = 3.0;
     let w = (track.w() - pad * 2.0) / labels.len().max(1) as f32;
@@ -2459,7 +2525,7 @@ unsafe fn draw_dropdown(
         rt.FillRoundedRectangle(&rect.rr(9.0), &bg);
     }
     if let Some(br) = brush(rt, p.row_border) {
-        rt.DrawRoundedRectangle(&rect.rr(9.0), &br, 1.0, None);
+        stroke_rr(rt, rect, 9.0, &br);
     }
     if let (Some(bt), Some(bm)) = (brush(rt, p.text), brush(rt, p.text_muted)) {
         draw_text(
@@ -2500,7 +2566,7 @@ unsafe fn draw_button(
     }
     if !primary {
         if let Some(br) = brush(rt, p.row_border) {
-            rt.DrawRoundedRectangle(&rect.rr(9.0), &br, 1.0, None);
+            stroke_rr(rt, rect, 9.0, &br);
         }
     }
     let text_col = if primary {
@@ -2571,13 +2637,7 @@ unsafe fn paint(st: &mut UiState) {
     // Top header background & subtle divider
     let hdr = HeaderLayout::compute(w);
     rt.FillRectangle(&Rect::new(0.0, 0.0, w, HEADER_H).d2d(), &b_header);
-    rt.DrawLine(
-        D2D_POINT_2F { x: 0.0, y: HEADER_H },
-        D2D_POINT_2F { x: w, y: HEADER_H },
-        &b_row_border,
-        1.0,
-        None,
-    );
+    stroke_hline(&rt, 0.0, w, HEADER_H, &b_row_border);
 
     // Compact pill tab bar (Curves | Games | Settings)
     draw_segmented(
@@ -2781,19 +2841,19 @@ unsafe fn paint_curves(
 
     // Main curve graph card
     rt.FillRoundedRectangle(&cl.graph_card.rr(12.0), b_row);
-    rt.DrawRoundedRectangle(&cl.graph_card.rr(12.0), b_border, 1.0, None);
+    stroke_rr(rt, cl.graph_card, 12.0, b_border);
     if let Some(pb) = brush(rt, p.plot_bg) {
         rt.FillRoundedRectangle(&cl.plot.rr(6.0), &pb);
     }
     if let Some(pbr) = brush(rt, p.plot_border) {
-        rt.DrawRoundedRectangle(&cl.plot.rr(6.0), &pbr, 1.0, None);
+        stroke_rr(rt, cl.plot, 6.0, &pbr);
     }
 
     // Horizontal gridlines & Y axis labels
     for pct in (0..=100).step_by(25) {
         let y = cl.plot.b - (pct as f32 / 100.0) * cl.plot.h();
         if pct > 0 && pct < 100 {
-            rt.DrawLine(D2D_POINT_2F { x: cl.plot.l, y }, D2D_POINT_2F { x: cl.plot.r, y }, b_grid, 1.0, None);
+            stroke_hline(rt, cl.plot.l, cl.plot.r, y, b_grid);
         }
         draw_text(
             rt,
@@ -2807,7 +2867,7 @@ unsafe fn paint_curves(
     for temp in (30..=90).step_by(10) {
         let x = temp_to_x(temp as f32, cl.plot);
         if temp > 30 {
-            rt.DrawLine(D2D_POINT_2F { x, y: cl.plot.t }, D2D_POINT_2F { x, y: cl.plot.b }, b_grid, 1.0, None);
+            stroke_vline(rt, x, cl.plot.t, cl.plot.b, b_grid);
         }
         draw_text(
             rt,
@@ -3019,16 +3079,16 @@ unsafe fn paint_games(
     let (mx, my) = st.mouse_pos;
     let games = list_custom_games(&st.config);
     let dirs = &st.config.game_detection.watch_dirs;
-    let gl = GamesLayout::compute(st.win_w, st.games_scroll_y, games.len(), dirs.len());
+    let gl = GamesLayout::compute(st.win_w, snap_px(st.games_scroll_y, st.dpi_scale), games.len(), dirs.len());
     let l_in = gl.group.l + 16.0;
     let r_in = gl.group.r - 16.0;
 
     rt.FillRoundedRectangle(&gl.group.rr(12.0), b_row);
-    rt.DrawRoundedRectangle(&gl.group.rr(12.0), b_border, 1.0, None);
+    stroke_rr(rt, gl.group, 12.0, b_border);
     let y1 = gl.group.t + 48.0;
     let y2 = gl.group.t + 96.0;
-    rt.DrawLine(D2D_POINT_2F { x: l_in, y: y1 }, D2D_POINT_2F { x: r_in, y: y1 }, b_border, 1.0, None);
-    rt.DrawLine(D2D_POINT_2F { x: l_in, y: y2 }, D2D_POINT_2F { x: r_in, y: y2 }, b_border, 1.0, None);
+    stroke_hline(rt, l_in, r_in, y1, b_border);
+    stroke_hline(rt, l_in, r_in, y2, b_border);
 
     draw_text(rt, "Game Mode", &st.fonts.body, Rect::new(l_in, gl.group.t, r_in - 60.0, y1), b_text);
     draw_toggle(rt, gl.toggle_game_mode, st.sp_tog_game_mode.value, p);
@@ -3061,7 +3121,7 @@ unsafe fn paint_games(
     draw_button(rt, &st.fonts, gl.btn_browse_exe, "Browse .exe", false, gl.btn_browse_exe.contains(mx, my), p);
 
     rt.FillRoundedRectangle(&gl.games_card.rr(12.0), b_row);
-    rt.DrawRoundedRectangle(&gl.games_card.rr(12.0), b_border, 1.0, None);
+    stroke_rr(rt, gl.games_card, 12.0, b_border);
     if games.is_empty() {
         draw_text(
             rt,
@@ -3088,7 +3148,7 @@ unsafe fn paint_games(
 
     draw_text(rt, "Watched folders", &st.fonts.small_semi, gl.header_watch, b_muted);
     rt.FillRoundedRectangle(&gl.watch_card.rr(12.0), b_row);
-    rt.DrawRoundedRectangle(&gl.watch_card.rr(12.0), b_border, 1.0, None);
+    stroke_rr(rt, gl.watch_card, 12.0, b_border);
     if dirs.is_empty() {
         draw_text(rt, "No watched folders configured", &st.fonts.small_center, gl.watch_card, b_muted);
     } else {
@@ -3112,7 +3172,7 @@ unsafe fn paint_settings(
 ) {
     let p = &st.palette;
     let (mx, my) = st.mouse_pos;
-    let sl = SettingsLayout::compute(st.win_w, st.settings_scroll_y);
+    let sl = SettingsLayout::compute(st.win_w, snap_px(st.settings_scroll_y, st.dpi_scale));
     let l_in = sl.card_appear.l + 16.0;
     let r_in = sl.card_appear.r - 16.0;
     let row_h = 48.0;
@@ -3120,10 +3180,10 @@ unsafe fn paint_settings(
     // 1. Appearance
     draw_text(rt, "Appearance", &st.fonts.small_semi, sl.h_appear, b_muted);
     rt.FillRoundedRectangle(&sl.card_appear.rr(12.0), b_row);
-    rt.DrawRoundedRectangle(&sl.card_appear.rr(12.0), b_border, 1.0, None);
+    stroke_rr(rt, sl.card_appear, 12.0, b_border);
     for i in 1..6 {
         let y = sl.card_appear.t + row_h * i as f32;
-        rt.DrawLine(D2D_POINT_2F { x: l_in, y }, D2D_POINT_2F { x: r_in, y }, b_border, 1.0, None);
+        stroke_hline(rt, l_in, r_in, y, b_border);
     }
 
     draw_text(rt, "Theme", &st.fonts.body, Rect::new(l_in, sl.card_appear.t, sl.theme_track.l - 12.0, sl.card_appear.t + row_h), b_text);
@@ -3177,10 +3237,10 @@ unsafe fn paint_settings(
     // 2. Behavior
     draw_text(rt, "Behavior", &st.fonts.small_semi, sl.h_behavior, b_muted);
     rt.FillRoundedRectangle(&sl.card_behavior.rr(12.0), b_row);
-    rt.DrawRoundedRectangle(&sl.card_behavior.rr(12.0), b_border, 1.0, None);
+    stroke_rr(rt, sl.card_behavior, 12.0, b_border);
     for i in 1..4 {
         let y = sl.card_behavior.t + row_h * i as f32;
-        rt.DrawLine(D2D_POINT_2F { x: l_in, y }, D2D_POINT_2F { x: r_in, y }, b_border, 1.0, None);
+        stroke_hline(rt, l_in, r_in, y, b_border);
     }
 
     let b0 = sl.card_behavior.t;
@@ -3212,9 +3272,9 @@ unsafe fn paint_settings(
     // 3. Startup & Shortcuts
     draw_text(rt, "Startup & Shortcuts", &st.fonts.small_semi, sl.h_startup, b_muted);
     rt.FillRoundedRectangle(&sl.card_startup.rr(12.0), b_row);
-    rt.DrawRoundedRectangle(&sl.card_startup.rr(12.0), b_border, 1.0, None);
+    stroke_rr(rt, sl.card_startup, 12.0, b_border);
     let sy1 = sl.card_startup.t + row_h;
-    rt.DrawLine(D2D_POINT_2F { x: l_in, y: sy1 }, D2D_POINT_2F { x: r_in, y: sy1 }, b_border, 1.0, None);
+    stroke_hline(rt, l_in, r_in, sy1, b_border);
 
     draw_text(rt, "Start with Windows", &st.fonts.body, Rect::new(l_in, sl.card_startup.t, sl.toggle_autostart.l - 12.0, sy1), b_text);
     draw_toggle(rt, sl.toggle_autostart, st.sp_tog_autostart.value, p);
@@ -3225,9 +3285,9 @@ unsafe fn paint_settings(
     // 4. Service & Config
     draw_text(rt, "Service & Config", &st.fonts.small_semi, sl.h_service, b_muted);
     rt.FillRoundedRectangle(&sl.card_service.rr(12.0), b_row);
-    rt.DrawRoundedRectangle(&sl.card_service.rr(12.0), b_border, 1.0, None);
+    stroke_rr(rt, sl.card_service, 12.0, b_border);
     let vy1 = sl.card_service.t + row_h;
-    rt.DrawLine(D2D_POINT_2F { x: l_in, y: vy1 }, D2D_POINT_2F { x: r_in, y: vy1 }, b_border, 1.0, None);
+    stroke_hline(rt, l_in, r_in, vy1, b_border);
 
     let svc_status = if st.service_online { "Windows Service · Running" } else { "Windows Service · Offline" };
     draw_text(rt, svc_status, &st.fonts.body, Rect::new(l_in, sl.card_service.t, sl.btn_service.l - 12.0, vy1), b_text);
@@ -3256,7 +3316,7 @@ unsafe fn paint_popover(
         rt.FillRoundedRectangle(&pr.rr(10.0), &bg);
     }
     if let Some(br) = brush(rt, p.window_border) {
-        rt.DrawRoundedRectangle(&pr.rr(10.0), &br, 1.0, None);
+        stroke_rr(rt, pr, 10.0, &br);
     }
     let visible = pop.visible_rows();
     for i in 0..visible {

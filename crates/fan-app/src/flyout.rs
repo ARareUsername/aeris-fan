@@ -1,4 +1,7 @@
-use crate::theme::{Palette, Spring};
+use crate::theme::{
+    configure_crisp_rt, crisp_stroke, enable_per_monitor_dpi, snap_half_px, snap_px, Palette,
+    Spring,
+};
 use fan_core::{
     BackdropMode, Config, CurvePoint, FanCurve, FanMode, IpcRequest, IpcResponse, Profile,
     ServiceState,
@@ -24,7 +27,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_MEASURING_MODE_GDI_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
@@ -43,7 +46,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
     GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetProcessDPIAware, SetTimer,
+    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
     CS_DBLCLKS, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SM_CYSCREEN,
     SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
@@ -125,6 +128,20 @@ impl Rect {
             radiusX: radius,
             radiusY: radius,
         }
+    }
+    fn rr_stroke(self, radius: f32, scale: f32) -> (D2D1_ROUNDED_RECT, f32) {
+        let (w, inset) = crisp_stroke(scale);
+        let r = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: snap_px(self.l, scale) + inset,
+                top: snap_px(self.t, scale) + inset,
+                right: snap_px(self.r, scale) - inset,
+                bottom: snap_px(self.b, scale) - inset,
+            },
+            radiusX: (radius - inset).max(0.0),
+            radiusY: (radius - inset).max(0.0),
+        };
+        (r, w)
     }
 }
 
@@ -264,6 +281,7 @@ struct FlyoutState {
     win_h: f32,
     ready_to_dismiss: bool,
     d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
     rt: Option<ID2D1HwndRenderTarget>,
     fonts: FlyoutFonts,
     palette: Palette,
@@ -303,7 +321,7 @@ pub fn run_flyout() -> Result<(), String> {
             }
         }
 
-        let _ = SetProcessDPIAware();
+        enable_per_monitor_dpi();
         let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
 
         let wc = WNDCLASSW {
@@ -440,6 +458,7 @@ pub fn run_flyout() -> Result<(), String> {
             win_h: initial_layout.total_h,
             ready_to_dismiss: false,
             d2d,
+            dwrite,
             rt: None,
             fonts,
             palette,
@@ -1106,6 +1125,7 @@ unsafe fn ensure_rt(st: &mut FlyoutState) -> Result<(), String> {
         .d2d
         .CreateHwndRenderTarget(&rt_props, &hwnd_props)
         .map_err(|e| format!("CreateHwndRenderTarget: {e}"))?;
+    configure_crisp_rt(&rt, &st.dwrite, st.dpi_scale);
     st.rt = Some(rt);
     Ok(())
 }
@@ -1129,7 +1149,7 @@ unsafe fn draw_text(
         &rect.d2d(),
         b,
         D2D1_DRAW_TEXT_OPTIONS_NONE,
-        DWRITE_MEASURING_MODE_NATURAL,
+        DWRITE_MEASURING_MODE_GDI_NATURAL,
     );
 }
 
@@ -1192,7 +1212,11 @@ unsafe fn draw_segmented(
         rt.FillRoundedRectangle(&track.rr(10.0), &tb);
     }
     if let Some(br) = brush(rt, p.row_border) {
-        rt.DrawRoundedRectangle(&track.rr(10.0), &br, 1.0, None);
+        let mut dpi_x = 96.0;
+        let mut dpi_y = 96.0;
+        rt.GetDpi(&mut dpi_x, &mut dpi_y);
+        let (rr, sw) = track.rr_stroke(10.0, (dpi_x / 96.0).max(1.0));
+        rt.DrawRoundedRectangle(&rr, &br, sw, None);
     }
     let pad = 3.0;
     let w = (track.w() - pad * 2.0) / labels.len().max(1) as f32;
@@ -1272,19 +1296,19 @@ unsafe fn paint(st: &mut FlyoutState) {
         return;
     };
 
+    let sc = st.dpi_scale;
+    let (sw, _) = crisp_stroke(sc);
+
     // Subtle outer glass border
-    rt.DrawRoundedRectangle(
-        &Rect::new(0.5, 0.5, FLYOUT_W - 0.5, layout.total_h - 0.5).rr(8.0),
-        &b_win_border,
-        1.0,
-        None,
-    );
+    let (outer_rr, outer_sw) = Rect::new(0.0, 0.0, FLYOUT_W, layout.total_h).rr_stroke(8.0, sc);
+    rt.DrawRoundedRectangle(&outer_rr, &b_win_border, outer_sw, None);
 
     // 1. Telemetry card
     let tel = layout.telemetry;
     rt.FillRoundedRectangle(&tel.rr(12.0), &b_row);
-    rt.DrawRoundedRectangle(&tel.rr(12.0), &b_border, 1.0, None);
-    let mid_x = (tel.l + tel.r) * 0.5;
+    let (tel_rr, _) = tel.rr_stroke(12.0, sc);
+    rt.DrawRoundedRectangle(&tel_rr, &b_border, sw, None);
+    let mid_x = snap_half_px((tel.l + tel.r) * 0.5, sc);
     rt.DrawLine(
         D2D_POINT_2F {
             x: mid_x,
@@ -1295,7 +1319,7 @@ unsafe fn paint(st: &mut FlyoutState) {
             y: tel.b - 12.0,
         },
         &b_border,
-        1.0,
+        sw,
         None,
     );
 
@@ -1404,7 +1428,8 @@ unsafe fn paint(st: &mut FlyoutState) {
     // 3. Contextual row (Curve or Manual)
     if let (Some(row), Some(drop)) = (layout.curve_card, layout.curve_drop) {
         rt.FillRoundedRectangle(&row.rr(11.0), &b_row);
-        rt.DrawRoundedRectangle(&row.rr(11.0), &b_border, 1.0, None);
+        let (row_rr, _) = row.rr_stroke(11.0, sc);
+        rt.DrawRoundedRectangle(&row_rr, &b_border, sw, None);
         draw_text(
             &rt,
             "Profile",
@@ -1421,7 +1446,8 @@ unsafe fn paint(st: &mut FlyoutState) {
         if let Some(bg) = brush(&rt, drop_bg) {
             rt.FillRoundedRectangle(&drop.rr(8.0), &bg);
         }
-        rt.DrawRoundedRectangle(&drop.rr(8.0), &b_border, 1.0, None);
+        let (drop_rr, _) = drop.rr_stroke(8.0, sc);
+        rt.DrawRoundedRectangle(&drop_rr, &b_border, sw, None);
         let label = profile_display_name(&st.last_curve_profile);
         draw_text(
             &rt,
@@ -1444,7 +1470,8 @@ unsafe fn paint(st: &mut FlyoutState) {
                 if let Some(bg) = brush(&rt, p.popover_bg) {
                     rt.FillRoundedRectangle(&box_r.rr(10.0), &bg);
                 }
-                rt.DrawRoundedRectangle(&box_r.rr(10.0), &b_border, 1.0, None);
+                let (box_rr, _) = box_r.rr_stroke(10.0, sc);
+                rt.DrawRoundedRectangle(&box_rr, &b_border, sw, None);
                 for (i, name) in st.curve_profiles.iter().enumerate() {
                     let ir = dropdown_item_rect(box_r, i);
                     let sel = name.eq_ignore_ascii_case(&st.last_curve_profile);
@@ -1477,7 +1504,8 @@ unsafe fn paint(st: &mut FlyoutState) {
         (layout.manual_card, layout.slider_cpu, layout.slider_gpu)
     {
         rt.FillRoundedRectangle(&card.rr(11.0), &b_row);
-        rt.DrawRoundedRectangle(&card.rr(11.0), &b_border, 1.0, None);
+        let (card_rr, _) = card.rr_stroke(11.0, sc);
+        rt.DrawRoundedRectangle(&card_rr, &b_border, sw, None);
 
         for (label, track, pct, vis) in [
             ("CPU", s_cpu, st.manual_cpu_pct, st.sp_manual_cpu.value),
@@ -1516,7 +1544,8 @@ unsafe fn paint(st: &mut FlyoutState) {
     // 4. Game Mode row
     let gr = layout.game_row;
     rt.FillRoundedRectangle(&gr.rr(11.0), &b_row);
-    rt.DrawRoundedRectangle(&gr.rr(11.0), &b_border, 1.0, None);
+    let (gr_rr, _) = gr.rr_stroke(11.0, sc);
+    rt.DrawRoundedRectangle(&gr_rr, &b_border, sw, None);
     draw_text(
         &rt,
         "Game Mode",
@@ -1547,7 +1576,8 @@ unsafe fn paint(st: &mut FlyoutState) {
             &b_row
         },
     );
-    rt.DrawRoundedRectangle(&fb.rr(10.0), &b_border, 1.0, None);
+    let (fb_rr, _) = fb.rr_stroke(10.0, sc);
+    rt.DrawRoundedRectangle(&fb_rr, &b_border, sw, None);
     draw_text(
         &rt,
         "Edit Curves & Settings",

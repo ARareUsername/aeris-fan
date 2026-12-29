@@ -1,6 +1,17 @@
 use fan_core::{BackdropMode, ThemeMode};
 use windows::core::{w, HSTRING};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1HwndRenderTarget, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_GDI_NATURAL,
+    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
@@ -432,6 +443,53 @@ pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Rgb {
         p
     };
     Rgb::new(hue(h + 1.0 / 3.0), hue(h), hue(h - 1.0 / 3.0))
+}
+
+/// Enable Per-Monitor V2 DPI awareness (falls back to System DPI on older Windows).
+pub unsafe fn enable_per_monitor_dpi() {
+    if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+        let _ = SetProcessDPIAware();
+    }
+}
+
+/// Configure Direct2D + DirectWrite for crisp text on premultiplied-alpha glass surfaces.
+/// At 100%-125% scaling, GDI_NATURAL snaps vertical stems to whole pixels with higher contrast.
+pub unsafe fn configure_crisp_rt(
+    rt: &ID2D1HwndRenderTarget,
+    dwrite: &IDWriteFactory,
+    dpi_scale: f32,
+) {
+    rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    let mode = if dpi_scale <= 1.25 {
+        DWRITE_RENDERING_MODE_GDI_NATURAL
+    } else {
+        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
+    };
+    if let Ok(params) =
+        dwrite.CreateCustomRenderingParams(1.8, 1.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, mode)
+    {
+        rt.SetTextRenderingParams(&params);
+    }
+}
+
+/// Snap a DIP coordinate to the nearest physical pixel boundary.
+#[inline]
+pub fn snap_px(v: f32, scale: f32) -> f32 {
+    (v * scale).round() / scale
+}
+
+/// Snap a 1px stroke coordinate to a physical pixel center so Direct2D doesn't blur it across 2px.
+#[inline]
+pub fn snap_half_px(v: f32, scale: f32) -> f32 {
+    ((v * scale).floor() + 0.5) / scale
+}
+
+/// Return a physical-pixel-aligned stroke width (~1 DIP) and half-stroke inset.
+#[inline]
+pub fn crisp_stroke(scale: f32) -> (f32, f32) {
+    let px = scale.round().max(1.0);
+    let w = px / scale;
+    (w, w * 0.5)
 }
 
 #[cfg(test)]
