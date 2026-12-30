@@ -104,6 +104,21 @@ Stop-Service PSSvc -ErrorAction SilentlyContinue
 Set-Service PSSvc -StartupType Disabled
 ```
 
+### Troubleshooting & Migrating from Other Fan Tools
+
+- **No PawnIO or third-party kernel driver needed:** Aeris Fan talks directly to Acer's built-in `root\WMI\AcerGamingFunction` interface.
+- **GPU temp reads `0°C` while GPU RPM shows:**
+  - If you previously used **FanControl** (with **PawnIO** / LibreHardwareMonitor) or **NBFC**, stop and uninstall them (including PawnIO if nothing else on your PC uses it). Polling the Embedded Controller (EC) from two tools at the same time causes EC port contention and can make `0x0A01` GPU temperature reads return `0`.
+  - On Optimus laptops, the dGPU may also report `0°C` while asleep in D3cold on the desktop until a game or GPU workload wakes it.
+
+### Updating
+
+Open **Settings -> Check updates** for one-click in-place updates from GitHub Releases (no reinstall needed), or run:
+
+```powershell
+aeris-fan update
+```
+
 ### Uninstall
 
 Uninstall cleanly from **Windows Settings -> Apps -> Installed apps -> Aeris Fan**, or run in an Administrator PowerShell:
@@ -127,6 +142,7 @@ aeris-fan quiet | gaming | max     Switch to a built-in or custom profile
 aeris-fan profile <name>           Switch to any named curve profile
 aeris-fan set <cpu%> [gpu%]        Set manual fan speeds (0-100)
 aeris-fan clear                    Clear manual override and return to automatic rules
+aeris-fan update                   Check GitHub Releases and install the latest update
 aeris-fan --flyout                 Open or toggle the Quick Flyout
 aeris-fan --ui                     Open the Full Curve Editor & Settings window
 aeris-fan --tray                   Run the system tray icon

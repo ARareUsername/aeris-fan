@@ -69,6 +69,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_APP_ANIM: u32 = WM_APP + 10;
+const WM_APP_UPDATE: u32 = WM_APP + 11;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const UI_CLASS_NAME: PCWSTR = w!("AerisFanUiWindow");
 
@@ -415,6 +416,7 @@ struct SettingsLayout {
     card_service: Rect,
     btn_service: Rect,
     btn_open_cfg: Rect,
+    btn_update: Rect,
 
     total_h: f32,
 }
@@ -457,9 +459,10 @@ impl SettingsLayout {
         let hv_t = card_startup.b + 16.0;
         let h_service = Rect::new(l, hv_t, r, hv_t + 22.0);
         let cv_t = h_service.b + 6.0;
-        let card_service = Rect::new(l, cv_t, r, cv_t + row_h * 2.0);
+        let card_service = Rect::new(l, cv_t, r, cv_t + row_h * 3.0);
         let btn_service = Rect::new(ir - 124.0, cv_t + 9.0, ir, cv_t + 39.0);
         let btn_open_cfg = Rect::new(ir - 134.0, cv_t + row_h + 9.0, ir, cv_t + row_h + 39.0);
+        let btn_update = Rect::new(ir - 144.0, cv_t + row_h * 2.0 + 9.0, ir, cv_t + row_h * 2.0 + 39.0);
 
         let total_h = (card_service.b + 24.0) - top0;
         Self {
@@ -486,6 +489,7 @@ impl SettingsLayout {
             card_service,
             btn_service,
             btn_open_cfg,
+            btn_update,
             total_h,
         }
     }
@@ -588,6 +592,16 @@ struct UiFonts {
     small_center: IDWriteTextFormat,
 }
 
+#[derive(Debug, Clone)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::updater::ReleaseInfo),
+    Updating(String),
+    Failed(String),
+}
+
 struct UiState {
     hwnd: HWND,
     sys_dpi_scale: f32,
@@ -604,6 +618,7 @@ struct UiState {
 
     nav: NavTab,
     service_online: bool,
+    config_loaded: bool,
     live_state: Option<ServiceState>,
     config: Config,
 
@@ -653,6 +668,7 @@ struct UiState {
     tracking_leave: bool,
     local_test_until: Option<Instant>,
     toast: Option<(String, Instant)>,
+    update_state: Arc<Mutex<UpdateUiState>>,
 }
 
 unsafe fn compute_initial_window_rect(cfg: &Config, scale: f32) -> (i32, i32, i32, i32, f32, f32) {
@@ -711,7 +727,7 @@ unsafe fn compute_initial_window_rect(cfg: &Config, scale: f32) -> (i32, i32, i3
 }
 
 unsafe fn persist_window_bounds(st: &mut UiState) {
-    if st.bounds_saved || IsIconic(st.hwnd).as_bool() {
+    if !st.config_loaded || st.bounds_saved || IsIconic(st.hwnd).as_bool() {
         return;
     }
     st.bounds_saved = true;
@@ -772,9 +788,9 @@ pub fn run_ui() -> Result<(), String> {
         };
         let sys_scale = dpi as f32 / 96.0;
 
-        let mut config = default_config();
         let mut live_state = None;
         let mut service_online = false;
+        let mut config_loaded = false;
         if let Ok(IpcResponse::Ok {
             state: Some(st), ..
         }) = crate::ipc::send_request(&IpcRequest::GetState)
@@ -782,13 +798,16 @@ pub fn run_ui() -> Result<(), String> {
             live_state = Some(st);
             service_online = true;
         }
-        if let Ok(IpcResponse::Ok {
+        let config = if let Ok(IpcResponse::Ok {
             config: Some(cfg), ..
         }) = crate::ipc::send_request(&IpcRequest::GetConfig)
         {
-            config = cfg;
             service_online = true;
-        }
+            config_loaded = true;
+            cfg
+        } else {
+            fan_core::config::load_or_default(&config_path()).unwrap_or_else(|_| default_config())
+        };
 
         let scale = sys_scale * config.ui.effective_scale_factor();
         let (x, y, win_px_w, win_px_h, win_w, win_h) = compute_initial_window_rect(&config, scale);
@@ -878,6 +897,7 @@ pub fn run_ui() -> Result<(), String> {
             wallpaper_accent,
             nav: NavTab::Curves,
             service_online,
+            config_loaded,
             live_state,
             selected_profile,
             active_tab: ActiveTab::Cpu,
@@ -916,6 +936,7 @@ pub fn run_ui() -> Result<(), String> {
             tracking_leave: false,
             local_test_until: None,
             toast: None,
+            update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
             config,
         });
         let state_ptr = Box::into_raw(state);
@@ -1144,6 +1165,10 @@ unsafe extern "system" fn ui_wndproc(
                 step_animations(st);
                 let _ = InvalidateRect(hwnd, None, false);
             }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE => {
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_PAINT => {
@@ -1621,6 +1646,7 @@ fn is_interactive_at(st: &UiState, x: f32, y: f32) -> bool {
                 || sl.toggle_desktop.contains(x, y)
                 || sl.btn_service.contains(x, y)
                 || sl.btn_open_cfg.contains(x, y)
+                || sl.btn_update.contains(x, y)
         }
     }
 }
@@ -1630,6 +1656,7 @@ fn save_config(st: &mut UiState, toast_msg: Option<&str>) {
         config: st.config.clone(),
     }) {
         Ok(IpcResponse::Ok { .. }) => {
+            st.config_loaded = true;
             if let Some(m) = toast_msg {
                 set_toast(st, m, 2);
             }
@@ -2299,6 +2326,77 @@ unsafe fn click_settings(st: &mut UiState, x: f32, y: f32) {
             .arg(path)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
+        return;
+    }
+    if sl.btn_update.contains(x, y) {
+        let cur = st
+            .update_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(UpdateUiState::Idle);
+        let hwnd_raw = st.hwnd.0 as isize;
+        let state_arc = Arc::clone(&st.update_state);
+        match cur {
+            UpdateUiState::Idle | UpdateUiState::UpToDate | UpdateUiState::Failed(_) => {
+                if let Ok(mut g) = state_arc.lock() {
+                    *g = UpdateUiState::Checking;
+                }
+                std::thread::spawn(move || {
+                    let next = match crate::updater::check_latest() {
+                        Ok(crate::updater::UpdateCheck::UpToDate) => UpdateUiState::UpToDate,
+                        Ok(crate::updater::UpdateCheck::Available(rel)) => {
+                            UpdateUiState::Available(rel)
+                        }
+                        Err(e) => UpdateUiState::Failed(e),
+                    };
+                    if let Ok(mut g) = state_arc.lock() {
+                        *g = next;
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as _),
+                            WM_APP_UPDATE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
+            }
+            UpdateUiState::Available(rel) => {
+                if let Ok(mut g) = state_arc.lock() {
+                    *g = UpdateUiState::Updating(rel.tag.clone());
+                }
+                std::thread::spawn(move || {
+                    match crate::updater::download_and_install(&rel) {
+                        Ok(()) => {
+                            crate::updater::relaunch_user_apps();
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(hwnd_raw as _),
+                                    WM_CLOSE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = state_arc.lock() {
+                                *g = UpdateUiState::Failed(e);
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(hwnd_raw as _),
+                                    WM_APP_UPDATE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+            UpdateUiState::Checking | UpdateUiState::Updating(_) => {}
+        }
     }
 }
 
@@ -3287,15 +3385,34 @@ unsafe fn paint_settings(
     rt.FillRoundedRectangle(&sl.card_service.rr(12.0), b_row);
     stroke_rr(rt, sl.card_service, 12.0, b_border);
     let vy1 = sl.card_service.t + row_h;
+    let vy2 = sl.card_service.t + row_h * 2.0;
     stroke_hline(rt, l_in, r_in, vy1, b_border);
+    stroke_hline(rt, l_in, r_in, vy2, b_border);
 
     let svc_status = if st.service_online { "Windows Service · Running" } else { "Windows Service · Offline" };
     draw_text(rt, svc_status, &st.fonts.body, Rect::new(l_in, sl.card_service.t, sl.btn_service.l - 12.0, vy1), b_text);
     let (svc_lbl, svc_primary) = if st.service_online { ("Uninstall", false) } else { ("Install & Start", true) };
     draw_button(rt, &st.fonts, sl.btn_service, svc_lbl, svc_primary, sl.btn_service.contains(mx, my), p);
 
-    draw_text(rt, "Configuration file", &st.fonts.body, Rect::new(l_in, vy1, sl.btn_open_cfg.l - 12.0, sl.card_service.b), b_text);
+    draw_text(rt, "Configuration file", &st.fonts.body, Rect::new(l_in, vy1, sl.btn_open_cfg.l - 12.0, vy2), b_text);
     draw_button(rt, &st.fonts, sl.btn_open_cfg, "Open config.toml", false, sl.btn_open_cfg.contains(mx, my), p);
+
+    let upd_state = st
+        .update_state
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or(UpdateUiState::Idle);
+    let ver = crate::updater::CURRENT_VERSION;
+    let (upd_text, upd_btn, upd_primary) = match &upd_state {
+        UpdateUiState::Idle => (format!("Version v{ver}"), "Check updates".to_string(), false),
+        UpdateUiState::Checking => (format!("Version v{ver} · Checking..."), "Checking...".to_string(), false),
+        UpdateUiState::UpToDate => (format!("Version v{ver} · Up to date"), "Check updates".to_string(), false),
+        UpdateUiState::Available(rel) => (format!("Update available: {}", rel.tag), "Update".to_string(), true),
+        UpdateUiState::Updating(tag) => (format!("Updating to {tag}..."), "Updating...".to_string(), false),
+        UpdateUiState::Failed(e) => (format!("Update error: {e}"), "Check updates".to_string(), false),
+    };
+    draw_text(rt, &upd_text, &st.fonts.body, Rect::new(l_in, vy2, sl.btn_update.l - 12.0, sl.card_service.b), b_text);
+    draw_button(rt, &st.fonts, sl.btn_update, &upd_btn, upd_primary, sl.btn_update.contains(mx, my), p);
 
     paint_scrollbar(rt, st.win_w, st.win_h, sl.total_h, st.settings_scroll_y, p);
 }

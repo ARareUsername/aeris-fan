@@ -230,6 +230,8 @@ fn install_failsafe_panic_hook() {
 
 fn run_loop(shutdown: Arc<AtomicBool>, wake_reapply: Arc<AtomicBool>) -> Result<(), String> {
     install_failsafe_panic_hook();
+    // Clean up leftover binary from an in-place update.
+    let _ = std::fs::remove_file(installed_exe_path().with_extension("exe.old"));
 
     let cfg = cfg_store::load_or_default(&fan_core::config_path()).unwrap_or_else(|e| {
         eprintln!("config load warning ({e}); using defaults");
@@ -551,6 +553,12 @@ pub fn install_service() -> Result<(), String> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create install dir failed: {e}"))?;
+        }
+        // Rename the running binary out of the way so in-place updates succeed even while tray/UI are open.
+        let old = target.with_extension("exe.old");
+        let _ = std::fs::remove_file(&old);
+        if target.exists() {
+            let _ = std::fs::rename(&target, &old);
         }
         std::fs::copy(&current, &target)
             .map_err(|e| format!("copy binary to {} failed: {e}", target.display()))?;

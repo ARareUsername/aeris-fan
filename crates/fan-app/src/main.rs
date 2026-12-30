@@ -8,6 +8,7 @@ mod service;
 mod theme;
 mod tray;
 mod ui;
+mod updater;
 
 fn attach_parent_console() {
     use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};

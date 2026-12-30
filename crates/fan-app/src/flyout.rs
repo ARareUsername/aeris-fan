@@ -344,7 +344,6 @@ pub fn run_flyout() -> Result<(), String> {
         };
         let sys_scale = dpi as f32 / 96.0;
 
-        let mut config = fallback_config();
         let mut live_state = None;
         let mut service_online = false;
 
@@ -355,13 +354,16 @@ pub fn run_flyout() -> Result<(), String> {
             live_state = Some(st);
             service_online = true;
         }
-        if let Ok(IpcResponse::Ok {
+        let config = if let Ok(IpcResponse::Ok {
             config: Some(cfg), ..
         }) = crate::ipc::send_request(&IpcRequest::GetConfig)
         {
-            config = cfg;
             service_online = true;
-        }
+            cfg
+        } else {
+            fan_core::config::load_or_default(&fan_core::config_path())
+                .unwrap_or_else(|_| fallback_config())
+        };
 
         let scale = sys_scale * config.ui.effective_scale_factor();
 

@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
+    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -84,11 +84,16 @@ fn read_line(handle: HANDLE) -> Result<String, String> {
 }
 
 pub fn send_request(req: &IpcRequest) -> Result<IpcResponse, String> {
-    let pipe_w = to_wide(PIPE_NAME);
+    send_request_on(PIPE_NAME, req)
+}
+
+fn send_request_on(pipe_name: &str, req: &IpcRequest) -> Result<IpcResponse, String> {
+    let pipe_w = to_wide(pipe_name);
     let mut last_err = String::new();
     let mut handle = None;
+    let mut not_found_retries = 0u32;
 
-    for _ in 0..5 {
+    for _ in 0..8 {
         let res = unsafe {
             CreateFileW(
                 PCWSTR(pipe_w.as_ptr()),
@@ -107,11 +112,16 @@ pub fn send_request(req: &IpcRequest) -> Result<IpcResponse, String> {
             }
             Err(e) => {
                 let err = unsafe { GetLastError() };
-                last_err = format!("cannot connect to {PIPE_NAME}: {e}");
+                last_err = format!("cannot connect to {pipe_name}: {e}");
                 if err == ERROR_PIPE_BUSY {
                     unsafe {
                         let _ = WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 500);
                     }
+                    continue;
+                }
+                if err == ERROR_FILE_NOT_FOUND && not_found_retries < 3 {
+                    not_found_retries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                     continue;
                 }
                 return Err(last_err);
@@ -138,7 +148,11 @@ pub fn send_request(req: &IpcRequest) -> Result<IpcResponse, String> {
 
 /// Briefly connects to unblock a server thread waiting in `ConnectNamedPipe` during shutdown.
 pub fn wake_server() {
-    let pipe_w = to_wide(PIPE_NAME);
+    wake_server_on(PIPE_NAME);
+}
+
+fn wake_server_on(pipe_name: &str) {
+    let pipe_w = to_wide(pipe_name);
     unsafe {
         if let Ok(h) = CreateFileW(
             PCWSTR(pipe_w.as_ptr()),
@@ -158,10 +172,19 @@ pub fn spawn_server(
     handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync>,
     shutdown: Arc<AtomicBool>,
 ) {
+    spawn_server_on(PIPE_NAME, handler, shutdown);
+}
+
+fn spawn_server_on(
+    pipe_name: &str,
+    handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let pipe_name = pipe_name.to_string();
     std::thread::Builder::new()
         .name("aeris-ipc".into())
         .spawn(move || {
-            let pipe_w = to_wide(PIPE_NAME);
+            let pipe_w = to_wide(&pipe_name);
             let sddl_w = to_wide(PIPE_SDDL);
 
             let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -182,40 +205,46 @@ pub fn spawn_server(
             };
 
             let sa_ptr = if sd_ok { Some(&mut sa as *mut _ as *const _) } else { None };
+            // Keep one pipe handle alive across requests so the pipe never disappears between calls.
+            let mut pipe: Option<PipeHandle> = None;
 
             while !shutdown.load(Ordering::Relaxed) {
-                let raw = unsafe {
-                    CreateNamedPipeW(
-                        PCWSTR(pipe_w.as_ptr()),
-                        PIPE_ACCESS_DUPLEX,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                        PIPE_UNLIMITED_INSTANCES,
-                        PIPE_BUFFER_BYTES,
-                        PIPE_BUFFER_BYTES,
-                        500,
-                        sa_ptr,
-                    )
-                };
-                if raw.is_invalid() {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    continue;
+                if pipe.is_none() {
+                    let raw = unsafe {
+                        CreateNamedPipeW(
+                            PCWSTR(pipe_w.as_ptr()),
+                            PIPE_ACCESS_DUPLEX,
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                            PIPE_UNLIMITED_INSTANCES,
+                            PIPE_BUFFER_BYTES,
+                            PIPE_BUFFER_BYTES,
+                            500,
+                            sa_ptr,
+                        )
+                    };
+                    if raw.is_invalid() {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        continue;
+                    }
+                    pipe = Some(PipeHandle(raw));
                 }
-                let pipe = PipeHandle(raw);
 
-                let connected = unsafe { ConnectNamedPipe(pipe.0, None) }.is_ok()
+                let handle = pipe.as_ref().unwrap().0;
+                let connected = unsafe { ConnectNamedPipe(handle, None) }.is_ok()
                     || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
 
                 if shutdown.load(Ordering::Relaxed) {
                     unsafe {
-                        let _ = DisconnectNamedPipe(pipe.0);
+                        let _ = DisconnectNamedPipe(handle);
                     }
                     break;
                 }
                 if !connected {
+                    pipe = None;
                     continue;
                 }
 
-                let response = match read_line(pipe.0) {
+                let response = match read_line(handle) {
                     Ok(line) if !line.trim().is_empty() => match serde_json::from_str::<IpcRequest>(&line) {
                         Ok(req) => handler(req),
                         Err(e) => IpcResponse::Error {
@@ -223,8 +252,8 @@ pub fn spawn_server(
                         },
                     },
                     Ok(_) => {
-                        unsafe {
-                            let _ = DisconnectNamedPipe(pipe.0);
+                        if unsafe { DisconnectNamedPipe(handle) }.is_err() {
+                            pipe = None;
                         }
                         continue;
                     }
@@ -233,16 +262,17 @@ pub fn spawn_server(
 
                 if let Ok(mut out) = serde_json::to_vec(&response) {
                     out.push(b'\n');
-                    let _ = write_all(pipe.0, &out);
+                    let _ = write_all(handle, &out);
                     unsafe {
-                        let _ = FlushFileBuffers(pipe.0);
+                        let _ = FlushFileBuffers(handle);
                     }
                 }
-                unsafe {
-                    let _ = DisconnectNamedPipe(pipe.0);
+                if unsafe { DisconnectNamedPipe(handle) }.is_err() {
+                    pipe = None;
                 }
             }
 
+            drop(pipe);
             if sd_ok && !sd.0.is_null() {
                 unsafe {
                     let _ = LocalFree(HLOCAL(sd.0));
@@ -250,4 +280,38 @@ pub fn spawn_server(
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn back_to_back_requests_never_drop() {
+        let pipe_name = format!(r"\\.\pipe\aeris-fan-test-{}", std::process::id());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handler: Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync> = Arc::new(|_req| {
+            IpcResponse::Ok {
+                state: None,
+                config: None,
+            }
+        });
+
+        spawn_server_on(&pipe_name, handler, shutdown.clone());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        for i in 0..50 {
+            let req = if i % 2 == 0 {
+                IpcRequest::GetState
+            } else {
+                IpcRequest::GetConfig
+            };
+            let resp = send_request_on(&pipe_name, &req)
+                .unwrap_or_else(|e| panic!("request {i} failed: {e}"));
+            assert!(matches!(resp, IpcResponse::Ok { .. }));
+        }
+
+        shutdown.store(true, Ordering::Relaxed);
+        wake_server_on(&pipe_name);
+    }
 }

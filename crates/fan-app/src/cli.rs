@@ -11,6 +11,7 @@ USAGE:
     aeris-fan <auto|quiet|gaming|max>
     aeris-fan set <cpu_pct> [gpu_pct]
     aeris-fan clear
+    aeris-fan update
     aeris-fan install | uninstall
     aeris-fan --tray | --ui | --run-console | --service"
     );
@@ -110,6 +111,21 @@ pub fn run_cli(cmd: &str, args: &[String]) -> Result<(), String> {
             let _ = expect_state(ipc::send_request(&IpcRequest::ClearManualOverride)?)?;
             println!("manual override cleared");
             Ok(())
+        }
+        "update" => {
+            println!("Checking for updates (current: v{})...", crate::updater::CURRENT_VERSION);
+            match crate::updater::check_latest()? {
+                crate::updater::UpdateCheck::UpToDate => {
+                    println!("aeris-fan is up to date.");
+                    Ok(())
+                }
+                crate::updater::UpdateCheck::Available(rel) => {
+                    println!("Downloading {}...", rel.tag);
+                    crate::updater::download_and_install(&rel)?;
+                    println!("Updated to {}.", rel.tag);
+                    Ok(())
+                }
+            }
         }
         "-h" | "--help" | "help" => {
             print_usage();
